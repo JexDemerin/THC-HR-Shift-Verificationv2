@@ -63,6 +63,7 @@ function loadPopup({ tabs = [], scanResult = null, pageGlobals = {} } = {}) {
   Object.assign(dom.window, pageGlobals);
   const sandboxSource = `${POPUP_SOURCE}\n;window.__findScheduleTab = findScheduleTab;` +
     `\nwindow.__isSchedulePath = isSchedulePath;` +
+    `\nwindow.__findAnyWellSkyTab = findAnyWellSkyTab;` +
     `\nwindow.__noScheduleTabMessage = noScheduleTabMessage;` +
     `\nwindow.__describeProgress = describeProgress;` +
     `\nwindow.__NO_WELLSKY_TAB = NO_WELLSKY_TAB;` +
@@ -523,4 +524,26 @@ test('progress reads as a sentence, not a dump of fields', () => {
     window.__describeProgress({ phase: 'activity notes', done: 3, total: 9, label: 'A/B' }),
     'activity notes: 3 of 9 — A/B'
   );
+});
+
+
+test('the read-only inspection tools accept any WellSky page', async () => {
+  // Gating these behind the schedule check was backwards. The scan is gated
+  // because it writes; the export only reads, and its whole job is to show us
+  // how a page we do NOT yet support is laid out. Requiring a supported page
+  // first makes it useless for exactly the case it exists for.
+  const { window } = loadPopup({
+    tabs: [{ id: 1, active: true, url: CLIENT_VIEW, lastAccessed: 300 }],
+  });
+
+  assert.equal((await window.__findAnyWellSkyTab()).tab.id, 1);
+  assert.equal((await window.__findScheduleTab()).tab, null, 'but the scan still refuses it');
+});
+
+test('inspection still refuses a tab that is not WellSky at all', async () => {
+  const { window } = loadPopup({
+    tabs: [{ id: 1, active: true, url: 'https://mail.google.com/', lastAccessed: 300 }],
+  });
+
+  assert.equal((await window.__findAnyWellSkyTab()).tab, null);
 });

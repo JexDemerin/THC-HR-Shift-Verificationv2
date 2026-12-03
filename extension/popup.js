@@ -93,18 +93,35 @@ function isSchedulePath(url) {
   }
 }
 
+// With several open, prefer the one being worked in: front-most in its window,
+// else the most recently looked at.
+function preferredTab(candidates) {
+  return (
+    candidates.find((t) => t.active) ||
+    candidates.slice().sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0] ||
+    null
+  );
+}
+
 // Returns the schedule tab plus every WellSky tab found, so a refusal can say
 // what IS open rather than just that the right thing isn't.
 async function findScheduleTab() {
   const wellSkyTabs = await chrome.tabs.query({ url: WELLSKY_URL_MATCH });
-  const schedule = wellSkyTabs.filter((t) => isSchedulePath(t.url));
-  // With several open, prefer the one being worked in: front-most in its
-  // window, else the most recently looked at.
-  const tab =
-    schedule.find((t) => t.active) ||
-    schedule.slice().sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0] ||
-    null;
-  return { tab, wellSkyTabs };
+  return { tab: preferredTab(wellSkyTabs.filter((t) => isSchedulePath(t.url))), wellSkyTabs };
+}
+
+// Any WellSky page at all, for the read-only inspection tools.
+//
+// These must NOT be held to the schedule-page rule the scan is held to. The
+// scan is gated because it WRITES, and writing from the wrong page corrupts
+// the Sheet. The export and the click probe only read and hand the markup
+// back -- and their whole purpose is to look at a page we do not yet
+// understand. Gating them was backwards: it locked the one tool that can tell
+// us how an unsupported page is laid out behind a check that the page is one
+// we already support.
+async function findAnyWellSkyTab() {
+  const wellSkyTabs = await chrome.tabs.query({ url: WELLSKY_URL_MATCH });
+  return { tab: preferredTab(wellSkyTabs), wellSkyTabs };
 }
 
 // What to say when no schedule tab was found. Naming the page that IS open is
@@ -275,7 +292,7 @@ async function exportCareLogHtml() {
   setStatus('Reading the WellSky tab...');
 
   try {
-    const { tab, wellSkyTabs } = await findScheduleTab();
+    const { tab, wellSkyTabs } = await findAnyWellSkyTab();
     if (!tab || !tab.id) {
       setStatus(noScheduleTabMessage(wellSkyTabs));
       return;
@@ -593,7 +610,7 @@ async function inspectShiftClick() {
   setStatus('Trying a few click targets on one completed shift...');
 
   try {
-    const { tab, wellSkyTabs } = await findScheduleTab();
+    const { tab, wellSkyTabs } = await findAnyWellSkyTab();
     if (!tab || !tab.id) {
       setStatus(noScheduleTabMessage(wellSkyTabs));
       return;
