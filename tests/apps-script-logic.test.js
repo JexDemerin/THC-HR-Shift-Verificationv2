@@ -2330,3 +2330,111 @@ test('an old extension sending a bare array still works', () => {
   const log = ss.sheetNamed(code.logSheetName_('2026-12'));
   assert.equal(local(log._cells).slice(1).length, 1);
 });
+
+test('a recurring booking keeps one row per day, not one row total', () => {
+  // WellSky reuses ONE event id for every day of a recurring schedule, so
+  // row_key alone is not an identity -- Monday and Friday of the same weekly
+  // booking share it. Keyed on row_key alone, each day overwrites the last and
+  // the week collapses to a single row.
+  const ss = makeFakeSpreadsheet();
+  const days = ['2026-12-01', '2026-12-02', '2026-12-03'];
+  code.doPost({ postData: { contents: JSON.stringify(days.map((date) =>
+    logRecord({
+      caregiver_name: 'Kulu, Larina', client_name: 'Cochrane, Kim',
+      shift_date: date, official_time_in: '10:00am', official_time_out: '6:00pm',
+      duration_minutes: 480, label_duration_minutes: 480,
+      event_id: 'recurring-77', row_key: 'recurring-77',
+    })
+  )) } });
+
+  const log = ss.sheetNamed(code.logSheetName_('2026-12'));
+  const header = local(log._cells[0]);
+  const dates = local(log._cells).slice(1).map((row) => row[header.indexOf('shift_date')]);
+  assert.deepEqual(dates.slice().sort(), days, 'all three days survive');
+});
+
+test('scanning one day of a recurring booking does not delete its other days', () => {
+  // The real shape of the bug. `kept` drops an existing row whose key is in
+  // this scan; keyed on row_key alone, EVERY day of a recurring booking shares
+  // the key, so a one-day scan matched all of them, dropped all of them, and
+  // wrote back only the day it read. Four logged days became one.
+  const ss = makeFakeSpreadsheet();
+  const day = (date) => logRecord({
+    caregiver_name: 'Toki, Kaliya', client_name: 'Chiang, Ryan',
+    shift_date: date, official_time_in: '2:30pm', official_time_out: '6:30pm',
+    duration_minutes: 240, label_duration_minutes: 240,
+    event_id: 'recurring-99', row_key: 'recurring-99',
+  });
+  code.doPost({ postData: { contents: JSON.stringify(
+    ['2026-12-01', '2026-12-02', '2026-12-04'].map(day)
+  ) } });
+
+  // Now a one-day scan of just 12/04, the way Scan Day sends it.
+  code.doPost({ postData: { contents: JSON.stringify({
+    records: [day('2026-12-04')],
+    coverage: { mode: 'schedule', dates: ['2026-12-04'] },
+  }) } });
+
+  const log = ss.sheetNamed(code.logSheetName_('2026-12'));
+  const header = local(log._cells[0]);
+  const dates = local(log._cells).slice(1)
+    .map((row) => row[header.indexOf('shift_date')]).sort();
+  assert.deepEqual(dates, ['2026-12-01', '2026-12-02', '2026-12-04'],
+    'the days this scan never looked at are still there');
+});
+
+test('a re-scan updates a recurring day in place rather than duplicating it', () => {
+  const ss = makeFakeSpreadsheet();
+  const shift = (date, out, minutes) => logRecord({
+    caregiver_name: 'Kulu, Larina', client_name: 'Cochrane, Kim',
+    shift_date: date, official_time_in: '10:00am', official_time_out: out,
+    duration_minutes: minutes, label_duration_minutes: minutes,
+    event_id: 'recurring-78', row_key: 'recurring-78',
+  });
+  code.doPost({ postData: { contents: JSON.stringify([
+    shift('2026-12-01', '6:00pm', 480), shift('2026-12-02', '6:00pm', 480),
+  ]) } });
+  code.doPost({ postData: { contents: JSON.stringify([
+    shift('2026-12-01', '7:00pm', 540), shift('2026-12-02', '6:00pm', 480),
+  ]) } });
+
+  const log = ss.sheetNamed(code.logSheetName_('2026-12'));
+  const header = local(log._cells[0]);
+  const rows = local(log._cells).slice(1);
+  assert.equal(rows.length, 2, 'still two rows, not four');
+  const dec1 = rows.find((row) => row[header.indexOf('shift_date')] === '2026-12-01');
+  assert.equal(dec1[header.indexOf('official_time_out')], '7:00pm', 'and the edit landed');
+});
+
+test('doGet hands ?app=verify to the Shift Verification app', () => {
+  // The verification app is served from this same deployment. Dropping the
+  // route takes it offline, which has happened once already.
+  const calls = [];
+  code.serveVerificationApp_ = () => {
+    calls.push(true);
+    return 'verification-app-html';
+  };
+
+  assert.equal(code.doGet({ parameter: { app: 'verify' } }), 'verification-app-html');
+  assert.equal(calls.length, 1);
+});
+
+test('doGet without ?app=verify still reports the build', () => {
+  // Opening the Web App URL plain is how a deployment is checked, and it must
+  // keep working now that the URL also carries the verification app.
+  const captured = [];
+  code.ContentService.createTextOutput = (text) => {
+    captured.push(text);
+    return { setMimeType: () => 'output' };
+  };
+
+  code.doGet({ parameter: {} });
+  code.doGet(); // and called with nothing at all
+
+  assert.equal(captured.length, 2);
+  for (const text of captured) {
+    const payload = JSON.parse(text);
+    assert.equal(payload.ok, true);
+    assert.equal(payload.build, code.CODE_GS_BUILD);
+  }
+});

@@ -39,7 +39,7 @@ var SCRIPT_VERSION = 12;
 // purpose (bumping it would force an extension update for nothing), which left
 // no way to tell a deployed fix from a forgotten one. Open the Web App URL in a
 // browser and read `build`.
-var CODE_GS_BUILD = 'client-scan-1';
+var CODE_GS_BUILD = 'client-scan-2';
 
 // official_* is the time on the calendar label -- what WellSky's own Edit Care
 // Log dialog labels "Official", i.e. the agreed hours the shift is paid on.
@@ -613,20 +613,31 @@ function upsertLogRows_(monthKey, records, coverage) {
   var sheet = getOrCreateSheet_(logSheetName_(monthKey), LOG_HEADERS);
   var existing = readLogRecords_(monthKey);
 
+  // WellSky reuses ONE event id across every day of a recurring schedule, so
+  // row_key alone collides: Monday's shift and Friday's shift of the same
+  // weekly booking share it. Every day after the first would overwrite the one
+  // before and only a single row of the week would survive. The date makes the
+  // identity unique per actual shift.
+  var keyOf = function (record) {
+    return record.row_key
+      ? String(record.row_key) + '|' + normalizeDateValue_(record.shift_date)
+      : '';
+  };
+
   var existingByKey = {};
   existing.forEach(function (record) {
-    if (record.row_key) existingByKey[String(record.row_key)] = record;
+    if (record.row_key) existingByKey[keyOf(record)] = record;
   });
 
   var isCovered = coverageIndexFor_(records, coverage);
   var incomingKeys = {};
   records.forEach(function (record) {
-    if (record.row_key) incomingKeys[String(record.row_key)] = true;
+    if (record.row_key) incomingKeys[keyOf(record)] = true;
   });
 
   var kept = existing.filter(function (record) {
     // Anything this scan is about to write is handled by the merge below.
-    if (record.row_key && incomingKeys[String(record.row_key)]) return false;
+    if (record.row_key && incomingKeys[keyOf(record)]) return false;
     // Not a row this script created -- the office added it, so it is not ours
     // to delete even on a date the scan covered. Coverage says "WellSky is
     // authoritative for the shifts I read", not "nothing else may exist here".
@@ -636,7 +647,7 @@ function upsertLogRows_(monthKey, records, coverage) {
   });
 
   var mergedIncoming = records.map(function (record) {
-    var previous = record.row_key ? existingByKey[String(record.row_key)] : null;
+    var previous = record.row_key ? existingByKey[keyOf(record)] : null;
     return previous ? mergeRecord_(previous, record) : record;
   });
 
@@ -1237,7 +1248,13 @@ function jsonOutput_(payload) {
 // saving the script changes nothing until a new deployment version is
 // published -- this makes that difference visible instead of leaving you to
 // infer it from missing tabs.
-function doGet() {
+function doGet(e) {
+  var params = (e && e.parameter) || {};
+  // The Shift Verification app is served from this same deployment, so its
+  // URL is this one with ?app=verify. serveVerificationApp_ lives in the
+  // project's other script file; leaving this route out takes the app offline.
+  if (params.app === 'verify') return serveVerificationApp_();
+
   return jsonOutput_({
     ok: true,
     script_version: SCRIPT_VERSION,
