@@ -106,7 +106,16 @@
     return diff >= 0 ? diff : null;
   }
 
-  function extractClientName(eventEl) {
+  // The name printed on the shift tile. WHOSE name that is depends on the
+  // view: on the weekly caregiver schedule the rows are caregivers and the
+  // tile names the client; on the weekly client schedule it is exactly the
+  // other way round. Confirmed against both pages -- a client row for
+  // "Cao, Alexander" carries tiles reading "Cao, Jaime", and that shift's Edit
+  // Care Log dialog lists Client: Cao, Alexander / Caregiver: Cao, Jaime.
+  //
+  // So this function deliberately does NOT say "client". Reading the tile as
+  // the client on every page is the bug that wrote a whole week backwards.
+  function extractTileName(eventEl) {
     const nameAnchor = eventEl.querySelector('.title .name');
     if (!nameAnchor) return null;
     const clone = nameAnchor.cloneNode(true);
@@ -173,15 +182,25 @@
     }
   }
 
-  function extractRecord(caregiverName, eventEl) {
+  function normalizeName(value) {
+    return String(value == null ? '' : value).replace(/\s+/g, ' ').trim().toLowerCase();
+  }
+
+  // `rowName` is whatever the left-hand column of this page holds; `orientation`
+  // says which of the two people that is.
+  function extractRecord(rowName, eventEl, orientation) {
     const statusToken =
       Array.from(eventEl.classList).find((c) => c !== '_event' && c !== 'ajSet') || null;
     const mappedStatus = statusToken ? STATUS_MAP[statusToken] : undefined;
 
     const start = parseTimestamp(eventEl.getAttribute('data-start'));
     const end = parseTimestamp(eventEl.getAttribute('data-end'));
-    const clientName = extractClientName(eventEl);
+    const tileName = extractTileName(eventEl);
     const shiftDate = (start && start.date) || (end && end.date) || null;
+
+    const onClientView = orientation === 'client';
+    const caregiverName = onClientView ? tileName : rowName;
+    const clientName = onClientView ? rowName : tileName;
 
     const isConfident = Boolean(caregiverName && clientName && mappedStatus && shiftDate);
     const finalStatus = isConfident ? mappedStatus : 'unparsed';
@@ -312,22 +331,67 @@
     );
   }
 
-  function scan() {
+  // What the schedule's LEFT-HAND column holds, read off that column's own
+  // header: "Client" on the weekly client schedule, "Caregiver" on the weekly
+  // caregiver schedule. Returns null when neither word is found, which means
+  // the page is not laid out the way we expect and nothing should be assumed.
+  //
+  // This is the check that decides which scan may run where. Position alone
+  // cannot tell a client from a caregiver -- they are both just names in the
+  // same cell -- and reading the wrong one writes every row backwards.
+  function detectRowColumnKind() {
+    const firstRow = document.querySelector('tr.sched_row');
+    const table = firstRow && firstRow.closest ? firstRow.closest('table') : null;
+    if (!table) return null;
+
+    // Everything above the first caregiver/client row is header.
+    const cells = [];
+    for (const row of Array.from(table.rows || [])) {
+      if (row.classList && row.classList.contains('sched_row')) break;
+      for (const cell of Array.from(row.cells || [])) cells.push(cell);
+    }
+
+    for (const cell of cells) {
+      // Day columns read "Mon 11/30"; the one we want is a bare word, possibly
+      // followed by the S/C/P count headers.
+      const text = normalizeName(cell.textContent);
+      if (/^clients?\b/.test(text)) return 'client';
+      if (/^(caregivers?|staff|employees?)\b/.test(text)) return 'caregiver';
+    }
+    return null;
+  }
+
+  function scan(targetClient) {
     const rows = Array.from(document.querySelectorAll('tr.sched_row'));
     const records = [];
     const eventElsByEventId = new Map();
     const columnDates = mapColumnsToDates(rows);
+    const wantedClient = targetClient ? normalizeName(targetClient) : null;
+    const orientation = wantedClient ? 'client' : 'caregiver';
+    const matchedRowNames = [];
+    const allRowNames = [];
 
     for (const row of rows) {
-      const caregiverAnchor = row.querySelector('.person-name a');
-      const caregiverName = caregiverAnchor
-        ? caregiverAnchor.textContent.replace(/\s+/g, ' ').trim()
+      const rowAnchor = row.querySelector('.person-name a');
+      const rowName = rowAnchor
+        ? rowAnchor.textContent.replace(/\s+/g, ' ').trim()
         : null;
+      if (rowName) allRowNames.push(rowName);
+
+      // A client scan reads ONE row. Matching the typed name against the left
+      // column is also what proves the page really is the client view: on the
+      // caregiver schedule that column holds caregivers, so a client's name
+      // matches nothing and the scan refuses rather than reading every tile
+      // backwards.
+      if (wantedClient) {
+        if (normalizeName(rowName) !== wantedClient) continue;
+        matchedRowNames.push(rowName);
+      }
 
       const events = Array.from(row.querySelectorAll('.day-data ._event'));
       const datesWithShifts = new Set();
       for (const eventEl of events) {
-        const record = extractRecord(caregiverName, eventEl);
+        const record = extractRecord(rowName, eventEl, orientation);
         records.push(record);
         if (record.shift_date) datesWithShifts.add(record.shift_date);
         if (record.event_id) eventElsByEventId.set(record.event_id, eventEl);
@@ -335,16 +399,29 @@
 
       // Every caregiver on screen gets a row for every visible date, so a
       // caregiver with no shift that day shows "-" instead of being missing.
-      if (caregiverName) {
+      //
+      // Not done for a client scan: the placeholder carries a caregiver name,
+      // and on a client row there is no caregiver to name. The empty days are
+      // declared as coverage dates instead, which is what actually clears a
+      // stale cell.
+      if (rowName && !wantedClient) {
         for (const date of columnDates) {
           if (!datesWithShifts.has(date)) {
-            records.push(buildNoShiftRecord(caregiverName, date));
+            records.push(buildNoShiftRecord(rowName, date));
           }
         }
       }
     }
 
-    return { records, rowCount: rows.length, eventElsByEventId, columnDates };
+    return {
+      records,
+      rowCount: rows.length,
+      eventElsByEventId,
+      columnDates,
+      orientation,
+      matchedRowNames,
+      allRowNames,
+    };
   }
 
   // Date first (chronological), then caregiver name (alphabetical) within each
@@ -723,7 +800,71 @@
       };
     }
 
-    const { records: allRecords, rowCount, eventElsByEventId, columnDates } = scan();
+    // Which client a one-client scan is for, handed over the same way the
+    // one-day scan's date is. Read once and cleared, so a leftover value can't
+    // silently narrow the next full scan to a single client.
+    const targetClient = window.__thcScanClientName || null;
+    try {
+      delete window.__thcScanClientName;
+    } catch (err) {
+      window.__thcScanClientName = null;
+    }
+
+    // A client scan is only safe on a page whose left column is clients. The
+    // caregiver schedule is the one page we KNOW it is not, and there the row
+    // match below could succeed against a caregiver of the same name, so rule
+    // it out by URL before anything is read.
+    const columnKind = detectRowColumnKind();
+
+    // A client scan is only safe where the left column really is clients.
+    // Two independent reasons to refuse, because one of them failing open
+    // would put us straight back to writing rows backwards:
+    //   - the URL is the caregiver schedule, which it is definitively not
+    //   - the left column's own header does not say "Client"
+    if (targetClient) {
+      const onCaregiverUrl = window.location.pathname.indexOf('/weekly/caregivers') !== -1;
+      if (onCaregiverUrl || columnKind !== 'client') {
+        return {
+          wrongViewForClientScan: true,
+          targetClient,
+          columnKind,
+          pageUrl: window.location.href,
+        };
+      }
+    }
+
+    // And the reverse: a whole-schedule or single-day scan reads the left
+    // column as caregivers, so it must refuse a page whose left column is
+    // clients even if the URL somehow passed.
+    if (!targetClient && columnKind === 'client') {
+      return {
+        wrongViewForScheduleScan: true,
+        columnKind,
+        pageUrl: window.location.href,
+      };
+    }
+
+    const {
+      records: allRecords,
+      rowCount,
+      eventElsByEventId,
+      columnDates,
+      orientation,
+      matchedRowNames,
+      allRowNames,
+    } = scan(targetClient);
+
+    if (targetClient && matchedRowNames.length === 0) {
+      // Nothing was read, so nothing is written. A client scan that quietly
+      // wrote an empty result would clear that client's whole week.
+      return {
+        targetClient,
+        clientNotFound: true,
+        availableRowNames: allRowNames,
+        rowCount,
+        pageUrl: window.location.href,
+      };
+    }
 
     // A one-day scan is requested by setting this on the window just before the
     // file is injected -- chrome.scripting.executeScript can't pass arguments to
@@ -868,6 +1009,16 @@
       pageUrl: window.location.href,
       scannedAt: new Date().toISOString(),
       targetDate: targetDate,
+      targetClient: targetClient,
+      // The slice of WellSky this scan actually read, which is what the Sheet
+      // is allowed to delete within. Dates come from the COLUMNS on screen,
+      // not from the rows found: a day the client had no shift was still read,
+      // and is exactly the day whose stale row has to go.
+      coverage: {
+        mode: targetClient ? 'client' : 'schedule',
+        client_name: targetClient || null,
+        dates: targetDate ? [targetDate] : columnDates,
+      },
     };
   } catch (err) {
     return {

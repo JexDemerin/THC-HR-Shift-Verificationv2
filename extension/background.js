@@ -56,7 +56,7 @@ chrome.windows.onRemoved.addListener((windowId) => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.type === 'SEND_TO_SHEET') {
-    sendToSheet(message.webhookUrl, message.records)
+    sendToSheet(message.webhookUrl, message.records, message.coverage)
       .then((result) => sendResponse({ ok: true, result }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true; // keep the message channel open for the async response
@@ -124,14 +124,17 @@ function downloadCareLogExport(result) {
   });
 }
 
-async function sendToSheet(webhookUrl, records) {
+async function sendToSheet(webhookUrl, records, coverage) {
   const response = await fetch(webhookUrl, {
     method: 'POST',
     // text/plain avoids a CORS preflight request, which Apps Script Web
     // Apps don't answer correctly — Apps Script still reads the body as
     // JSON on its end regardless of this header.
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify(records),
+    // A bare array still means "a whole-schedule scan", which is what every
+    // older build sent -- the wrapper is only added when there is coverage to
+    // declare, so an un-updated Apps Script keeps working.
+    body: JSON.stringify(coverage ? { records, coverage } : records),
   });
 
   const text = await response.text();

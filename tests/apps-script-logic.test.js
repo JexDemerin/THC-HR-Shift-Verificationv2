@@ -2188,3 +2188,145 @@ test("a scanned shift that vanished from WellSky is still cleaned up", () => {
   assert.equal(keys.indexOf('902'), -1, 'the deleted shift is gone');
   assert.ok(keys.indexOf('903') !== -1);
 });
+
+// ---------------------------------------------------------------------------
+// Coverage scoping: what a scan is entitled to delete.
+// ---------------------------------------------------------------------------
+
+function clientScan(records, clientName, dates) {
+  return {
+    postData: {
+      contents: JSON.stringify({
+        records,
+        coverage: { mode: 'client', client_name: clientName, dates },
+      }),
+    },
+  };
+}
+
+test('a client scan does not delete the other clients that caregiver saw that day', () => {
+  // The data-loss trap. Coverage used to be keyed (caregiver, date), and a
+  // client scan sends rows for ONE client. Kulu works for Cochrane and for
+  // Ali on the same day; scanning Cochrane would mark Kulu/that-date covered,
+  // find no Ali row in the scan, and delete a shift that is still in WellSky.
+  const ss = makeFakeSpreadsheet();
+  const cochrane = logRecord({
+    caregiver_name: 'Kulu, Larina', client_name: 'Cochrane, Kim',
+    shift_date: '2026-12-01', official_time_in: '10:00am', official_time_out: '6:00pm',
+    duration_minutes: 480, label_duration_minutes: 480, event_id: 'c1', row_key: 'c1',
+  });
+  const ali = logRecord({
+    caregiver_name: 'Kulu, Larina', client_name: 'Ali, Aayan',
+    shift_date: '2026-12-01', official_time_in: '7:00pm', official_time_out: '9:00pm',
+    duration_minutes: 120, label_duration_minutes: 120, event_id: 'a1', row_key: 'a1',
+  });
+  code.doPost({ postData: { contents: JSON.stringify([cochrane, ali]) } });
+
+  // Now a client scan of Cochrane alone.
+  code.doPost(clientScan([cochrane], 'Cochrane, Kim', ['2026-12-01']));
+
+  const log = ss.sheetNamed(code.logSheetName_('2026-12'));
+  const header = local(log._cells[0]);
+  const keys = local(log._cells).slice(1).map((row) => row[header.indexOf('row_key')]);
+  assert.ok(keys.indexOf('a1') !== -1, "Ali's shift must survive a scan of Cochrane");
+  assert.ok(keys.indexOf('c1') !== -1, "Cochrane's own shift is still there");
+});
+
+test('a client scan still drops that client\'s shift deleted in WellSky', () => {
+  // The other half: scoping must not make the scan toothless. Within its own
+  // slice it is still authoritative.
+  const ss = makeFakeSpreadsheet();
+  const kept = logRecord({
+    caregiver_name: 'Kulu, Larina', client_name: 'Cochrane, Kim',
+    shift_date: '2026-12-01', official_time_in: '10:00am', official_time_out: '6:00pm',
+    duration_minutes: 480, label_duration_minutes: 480, event_id: 'c1', row_key: 'c1',
+  });
+  const removed = logRecord({
+    caregiver_name: 'Toki, Kaliya', client_name: 'Cochrane, Kim',
+    shift_date: '2026-12-01', official_time_in: '7:00pm', official_time_out: '9:00pm',
+    duration_minutes: 120, label_duration_minutes: 120, event_id: 'c2', row_key: 'c2',
+  });
+  code.doPost({ postData: { contents: JSON.stringify([kept, removed]) } });
+
+  code.doPost(clientScan([kept], 'Cochrane, Kim', ['2026-12-01']));
+
+  const log = ss.sheetNamed(code.logSheetName_('2026-12'));
+  const header = local(log._cells[0]);
+  const keys = local(log._cells).slice(1).map((row) => row[header.indexOf('row_key')]);
+  assert.ok(keys.indexOf('c2') === -1, 'the shift no longer in WellSky is gone');
+  assert.ok(keys.indexOf('c1') !== -1);
+});
+
+test('a client scan covers a day the client had no shift on', () => {
+  // A cancelled-to-nothing day sends no record at all, so coverage taken from
+  // the returned rows would never reach it and the stale row would live on.
+  // The dates come from the scan's column headers for exactly this reason.
+  const ss = makeFakeSpreadsheet();
+  const shift = logRecord({
+    caregiver_name: 'Kulu, Larina', client_name: 'Cochrane, Kim',
+    shift_date: '2026-12-02', official_time_in: '10:00am', official_time_out: '6:00pm',
+    duration_minutes: 480, label_duration_minutes: 480, event_id: 'c3', row_key: 'c3',
+  });
+  code.doPost({ postData: { contents: JSON.stringify([shift]) } });
+
+  // Re-scanned that week; the shift is gone from WellSky entirely.
+  code.doPost(clientScan([], 'Cochrane, Kim', ['2026-12-01', '2026-12-02']));
+
+  const log = ss.sheetNamed(code.logSheetName_('2026-12'));
+  const rows = local(log._cells).slice(1);
+  assert.equal(rows.length, 0, 'the emptied day was still within the scan');
+});
+
+test('a client scan with no client name deletes nothing', () => {
+  // Coverage with nothing to scope it is the dangerous case -- it must fail
+  // closed, not fall back to deleting by caregiver.
+  const ss = makeFakeSpreadsheet();
+  const shift = logRecord({
+    caregiver_name: 'Kulu, Larina', client_name: 'Cochrane, Kim',
+    shift_date: '2026-12-01', official_time_in: '10:00am', official_time_out: '6:00pm',
+    duration_minutes: 480, label_duration_minutes: 480, event_id: 'c4', row_key: 'c4',
+  });
+  code.doPost({ postData: { contents: JSON.stringify([shift]) } });
+  code.doPost(clientScan([], '', ['2026-12-01']));
+
+  const log = ss.sheetNamed(code.logSheetName_('2026-12'));
+  assert.equal(local(log._cells).slice(1).length, 1, 'nothing was deleted');
+});
+
+test('a schedule scan deletes by caregiver and date exactly as before', () => {
+  // The default path must be untouched by the new scoping.
+  const ss = makeFakeSpreadsheet();
+  const kept = logRecord({
+    caregiver_name: 'Kulu, Larina', client_name: 'Cochrane, Kim',
+    shift_date: '2026-12-01', official_time_in: '10:00am', official_time_out: '6:00pm',
+    duration_minutes: 480, label_duration_minutes: 480, event_id: 'd1', row_key: 'd1',
+  });
+  const removed = logRecord({
+    caregiver_name: 'Kulu, Larina', client_name: 'Ali, Aayan',
+    shift_date: '2026-12-01', official_time_in: '7:00pm', official_time_out: '9:00pm',
+    duration_minutes: 120, label_duration_minutes: 120, event_id: 'd2', row_key: 'd2',
+  });
+  code.doPost({ postData: { contents: JSON.stringify([kept, removed]) } });
+  code.doPost({ postData: { contents: JSON.stringify([kept]) } });
+
+  const log = ss.sheetNamed(code.logSheetName_('2026-12'));
+  const header = local(log._cells[0]);
+  const keys = local(log._cells).slice(1).map((row) => row[header.indexOf('row_key')]);
+  assert.ok(keys.indexOf('d2') === -1, 'a full scan of that caregiver/date still prunes');
+});
+
+test('an old extension sending a bare array still works', () => {
+  // The payload gained a wrapper. A plain array has to keep meaning
+  // "schedule scan", or an un-updated extension would start failing.
+  const ss = makeFakeSpreadsheet();
+  code.doPost({ postData: { contents: JSON.stringify([
+    logRecord({
+      caregiver_name: 'Kulu, Larina', client_name: 'Cochrane, Kim',
+      shift_date: '2026-12-01', official_time_in: '10:00am', official_time_out: '6:00pm',
+      duration_minutes: 480, label_duration_minutes: 480, event_id: 'e1', row_key: 'e1',
+    }),
+  ]) } });
+
+  const log = ss.sheetNamed(code.logSheetName_('2026-12'));
+  assert.equal(local(log._cells).slice(1).length, 1);
+});

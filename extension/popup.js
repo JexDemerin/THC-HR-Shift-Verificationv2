@@ -17,6 +17,8 @@ const settingsBtn = document.getElementById('settingsBtn');
 const brandLogo = document.getElementById('brandLogo');
 const scanDayInput = document.getElementById('scanDayInput');
 const scanDayBtn = document.getElementById('scanDayBtn');
+const scanClientInput = document.getElementById('scanClientInput');
+const scanClientBtn = document.getElementById('scanClientBtn');
 
 // Hide the white plate when the logo file isn't there, rather than leaving an
 // empty white box in the header -- that reads as something broken instead of
@@ -108,6 +110,45 @@ function preferredTab(candidates) {
 async function findScheduleTab() {
   const wellSkyTabs = await chrome.tabs.query({ url: WELLSKY_URL_MATCH });
   return { tab: preferredTab(wellSkyTabs.filter((t) => isSchedulePath(t.url))), wellSkyTabs };
+}
+
+// The weekly schedule grouped by CLIENT -- the one page a client scan may run
+// on. Defined as "a WellSky schedule page that is not the caregiver one"
+// rather than by its own path, because the caregiver view is the page we can
+// identify with certainty and the client view's URL is simply the weekly
+// schedule without that suffix. The scanner then confirms it properly by
+// reading the left column's header before it reads a single row.
+async function findClientViewTab() {
+  const wellSkyTabs = await chrome.tabs.query({ url: WELLSKY_URL_MATCH });
+  const candidates = wellSkyTabs.filter(
+    (t) => isWeeklySchedulePath(t.url) && !isSchedulePath(t.url)
+  );
+  return { tab: preferredTab(candidates), wellSkyTabs };
+}
+
+function isWeeklySchedulePath(url) {
+  try {
+    return new URL(url).pathname.indexOf('/weekly') !== -1;
+  } catch (err) {
+    return false;
+  }
+}
+
+function noClientViewTabMessage(wellSkyTabs) {
+  if (!wellSkyTabs.length) return NO_WELLSKY_TAB;
+  const showing = wellSkyTabs.map(describeTab).join(', ');
+  return (
+    'No tab is on the weekly schedule grouped by client — showing: ' +
+    `${showing}. Scan Client reads one client's row, so it needs the view with ` +
+    'client names down the left. On the caregiver view, use Scan Schedule or Scan Day.'
+  );
+}
+
+// Plain English for what a page's left column turned out to hold.
+function describeColumnKind(kind) {
+  if (kind === 'client') return 'clients';
+  if (kind === 'caregiver') return 'caregivers';
+  return 'neither clients nor caregivers as far as the scanner could tell';
 }
 
 // Any WellSky page at all, for the read-only inspection tools.
@@ -362,16 +403,30 @@ function describeProgress(progress) {
   return `${progress.phase}: ${progress.done}${of}${label}`;
 }
 
-async function scanSchedule(targetDate) {
+async function scanSchedule(targetDate, targetClient) {
   scanBtn.disabled = true;
   scanDayBtn.disabled = true;
+  scanClientBtn.disabled = true;
   startNewRunLog();
-  setStatus(targetDate ? `Scanning ${targetDate}...` : 'Scanning visible schedule...');
+  setStatus(
+    targetClient
+      ? `Scanning ${targetClient}'s week...`
+      : targetDate
+        ? `Scanning ${targetDate}...`
+        : 'Scanning visible schedule...'
+  );
 
   try {
-    const { tab, wellSkyTabs } = await findScheduleTab();
+    // A client scan wants the CLIENT weekly view; every other scan wants the
+    // caregiver one. The scanner re-checks the page's own column header before
+    // reading anything, so this only picks the tab -- it is not the safeguard.
+    const { tab, wellSkyTabs } = targetClient
+      ? await findClientViewTab()
+      : await findScheduleTab();
     if (!tab || !tab.id) {
-      setStatus(noScheduleTabMessage(wellSkyTabs));
+      setStatus(
+        targetClient ? noClientViewTabMessage(wellSkyTabs) : noScheduleTabMessage(wellSkyTabs)
+      );
       return;
     }
 
@@ -388,8 +443,11 @@ async function scanSchedule(targetDate) {
     // an earlier one-day scan can't silently narrow a full one.
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: (date) => { window.__thcScanTargetDate = date; },
-      args: [targetDate || null],
+      func: (date, client) => {
+        window.__thcScanTargetDate = date;
+        window.__thcScanClientName = client;
+      },
+      args: [targetDate || null, targetClient || null],
     });
 
     // Poll the beacon while the scan runs. A full week is several hundred
@@ -429,6 +487,34 @@ async function scanSchedule(targetDate) {
           'same place twice, that shift is the one to look at.'
       );
       if (progress) addLogEntry(`Last progress: ${JSON.stringify(progress)}`);
+      return;
+    }
+
+    if (result.wrongViewForClientScan) {
+      setStatus(
+        'That tab is not the client weekly schedule, so a client scan would read ' +
+          `every row backwards. Its left column is ${describeColumnKind(result.columnKind)}. ` +
+          'Open the weekly schedule grouped by client and try again.'
+      );
+      return;
+    }
+
+    if (result.wrongViewForScheduleScan) {
+      setStatus(
+        'That tab lists clients down the left, not caregivers, so Scan Schedule ' +
+          'and Scan Day would write the caregiver and client the wrong way round. ' +
+          'Switch to the caregiver view, or use Scan Client for a single client.'
+      );
+      return;
+    }
+
+    if (result.clientNotFound) {
+      const names = (result.availableRowNames || []).slice(0, 8).join(', ');
+      setStatus(
+        `No row on screen is named "${result.targetClient}". Nothing was read and ` +
+          'nothing was written. Check the spelling against the left column — it ' +
+          `shows: ${names || 'no names this scan could read'}.`
+      );
       return;
     }
 
@@ -510,6 +596,10 @@ async function scanSchedule(targetDate) {
       type: 'SEND_TO_SHEET',
       webhookUrl,
       records,
+      // Tells the Sheet which slice of WellSky this scan actually read, so it
+      // only prunes rows inside that slice. Without it a client scan would
+      // delete every OTHER client seen by the same caregivers those days.
+      coverage: result.coverage || null,
     });
 
     const sheetResult = response && response.result;
@@ -553,6 +643,7 @@ async function scanSchedule(targetDate) {
   } finally {
     scanBtn.disabled = false;
     scanDayBtn.disabled = false;
+    scanClientBtn.disabled = false;
   }
 }
 
@@ -699,6 +790,22 @@ scanDayBtn.addEventListener('click', () => {
 
 // Enter in the date field runs the day scan, so it works without reaching for
 // the mouse.
+scanClientBtn.addEventListener('click', () => {
+  const name = scanClientInput.value.trim();
+  if (!name) {
+    // Falling through to a full scan here would be a long operation nobody
+    // asked for, on the wrong page at that.
+    setStatus('Type a client name first — exactly as the left column spells it.');
+    scanClientInput.focus();
+    return;
+  }
+  scanSchedule(null, name);
+});
+
+scanClientInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') scanClientBtn.click();
+});
+
 scanDayInput.addEventListener('keydown', (event) => {
   if (event.key === 'Enter') scanDayBtn.click();
 });

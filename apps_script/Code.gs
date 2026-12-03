@@ -39,7 +39,7 @@ var SCRIPT_VERSION = 12;
 // purpose (bumping it would force an extension update for nothing), which left
 // no way to tell a deployed fix from a forgotten one. Open the Web App URL in a
 // browser and read `build`.
-var CODE_GS_BUILD = 'verification-columns-1';
+var CODE_GS_BUILD = 'client-scan-1';
 
 // official_* is the time on the calendar label -- what WellSky's own Edit Care
 // Log dialog labels "Official", i.e. the agreed hours the shift is paid on.
@@ -494,6 +494,63 @@ function isBlank_(value) {
   return value === '' || value === null || value === undefined;
 }
 
+// What a scan is ENTITLED to delete.
+//
+// A scan reads a slice of WellSky and the Sheet mirrors it, so a previously
+// logged shift that no longer appears in that slice has been deleted in
+// WellSky and its row goes too. The slice differs by scan:
+//
+//   schedule scan -> every caregiver on screen, every visible day. A caregiver
+//                    and date it read is fully known, so (caregiver, date).
+//   client scan   -> ONE client across the visible week. It knows nothing about
+//                    the other clients a caregiver saw that day, so the slice
+//                    is (client, date).
+//
+// Using (caregiver, date) for a client scan would be silent data loss: scanning
+// client A would delete the rows of every OTHER client seen by A's caregivers
+// on those days, because the scan has no record for them and coverage would
+// claim it did.
+function coverageIndexFor_(records, coverage) {
+  var mode = (coverage && coverage.mode) || 'schedule';
+
+  if (mode === 'client') {
+    var client = normalizeNameValue_(coverage && coverage.client_name);
+    // Dates come from the scan's own column headers, not from the rows it
+    // happened to find. A day where the client had NO shift is still a day the
+    // scan read -- and it is exactly the day whose stale row must be removed.
+    var dates = {};
+    ((coverage && coverage.dates) || []).forEach(function (date) {
+      var normalized = normalizeDateValue_(date);
+      if (normalized) dates[normalized] = true;
+    });
+    if (!client || !Object.keys(dates).length) {
+      // Nothing trustworthy to scope a deletion with, so delete nothing.
+      return function () { return false; };
+    }
+    return function (record) {
+      return (
+        normalizeNameValue_(record.client_name) === client &&
+        dates[normalizeDateValue_(record.shift_date)] === true
+      );
+    };
+  }
+
+  var covered = {};
+  records.forEach(function (record) {
+    if (record.caregiver_name && record.shift_date) covered[caregiverDateKey_(record)] = true;
+  });
+  return function (record) {
+    return covered[caregiverDateKey_(record)] === true;
+  };
+}
+
+// Names are compared for coverage only, where "Cochrane, Kim" and
+// "cochrane,  kim" must mean the same row. Never used for display.
+function normalizeNameValue_(value) {
+  if (value === null || value === undefined) return '';
+  return String(value).replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
 function caregiverDateKey_(record) {
   return String(record.caregiver_name) + '|' + String(record.shift_date);
 }
@@ -552,7 +609,7 @@ function sortRecordsForLog_(records) {
 // been deleted or recreated in WellSky and its old row is dropped. Rows for
 // any other pair (a different week, or a caregiver who was scrolled out of
 // view) are left completely untouched.
-function upsertLogRows_(monthKey, records) {
+function upsertLogRows_(monthKey, records, coverage) {
   var sheet = getOrCreateSheet_(logSheetName_(monthKey), LOG_HEADERS);
   var existing = readLogRecords_(monthKey);
 
@@ -561,10 +618,9 @@ function upsertLogRows_(monthKey, records) {
     if (record.row_key) existingByKey[String(record.row_key)] = record;
   });
 
-  var covered = {};
+  var isCovered = coverageIndexFor_(records, coverage);
   var incomingKeys = {};
   records.forEach(function (record) {
-    if (record.caregiver_name && record.shift_date) covered[caregiverDateKey_(record)] = true;
     if (record.row_key) incomingKeys[String(record.row_key)] = true;
   });
 
@@ -576,7 +632,7 @@ function upsertLogRows_(monthKey, records) {
     // authoritative for the shifts I read", not "nothing else may exist here".
     if (!isScannerRow_(record)) return true;
     // Outside this scan's coverage -- not ours to judge, leave it alone.
-    return !covered[caregiverDateKey_(record)];
+    return !isCovered(record);
   });
 
   var mergedIncoming = records.map(function (record) {
@@ -1192,8 +1248,12 @@ function doGet() {
 }
 
 function doPost(e) {
-  var records = JSON.parse(e.postData.contents);
-  if (!Array.isArray(records)) records = records.records || [];
+  var payload = JSON.parse(e.postData.contents);
+  var records = Array.isArray(payload) ? payload : payload.records || [];
+  // Says which slice of WellSky this scan actually read, so the delete rule
+  // below can be scoped to it. Absent on an older extension, which only ever
+  // sent whole-schedule scans -- hence the 'schedule' default.
+  var coverage = (!Array.isArray(payload) && payload.coverage) || null;
 
   // Group by month so a scan spanning a month boundary files each row in the
   // right pair of tabs.
@@ -1209,6 +1269,15 @@ function doPost(e) {
     byMonth[monthKey].push(record);
   });
 
+  // A scan that found NOTHING still read something. Without this, a client
+  // whose whole week was cancelled sends zero rows, no month is opened, and
+  // the stale cells stay on the grid looking like hours nobody ever worked.
+  // The declared coverage is what says those days were genuinely looked at.
+  ((coverage && coverage.dates) || []).forEach(function (date) {
+    var monthKey = monthKeyOf_(normalizeDateValue_(date));
+    if (monthKey && !byMonth[monthKey]) byMonth[monthKey] = [];
+  });
+
   var written = 0;
   var monthsTouched = [];
   Object.keys(byMonth).sort().forEach(function (monthKey) {
@@ -1216,13 +1285,21 @@ function doPost(e) {
     // "2026-07 Log" naming, so previously-scanned rows carry over instead of
     // being stranded in an orphaned tab next to a newly-created one.
     migrateLegacyTabNames_(monthKey);
-    written += upsertLogRows_(monthKey, byMonth[monthKey]);
+    written += upsertLogRows_(monthKey, byMonth[monthKey], coverage);
     // Exactly the days this scan read. Every other day's grid cells are left
     // alone, so a one-day scan cannot disturb the rest of the month.
+    //
+    // Taken from the scan's declared coverage where it gave one, NOT from the
+    // rows it returned: a day the client had no shift on produces no row, yet
+    // it is precisely the day whose now-stale cell has to be redrawn.
     var scannedDates = {};
     byMonth[monthKey].forEach(function (record) {
       var date = normalizeDateValue_(record.shift_date);
       if (date) scannedDates[date] = true;
+    });
+    ((coverage && coverage.dates) || []).forEach(function (date) {
+      var normalized = normalizeDateValue_(date);
+      if (normalized && monthKeyOf_(normalized) === monthKey) scannedDates[normalized] = true;
     });
     rebuildPayrollSheet_(monthKey, scannedDates);
     rebuildClientHoursSheet_(monthKey, scannedDates);

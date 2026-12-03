@@ -27,9 +27,14 @@ function buildFixture({ status, dataStart, dataEnd, clientName, caregiverName, e
   `;
 }
 
-async function runScanScript(bodyHtml, { runScripts = false, fetchImpl, breakDocument = false, targetDate, windowRef } = {}) {
+const CAREGIVER_VIEW_URL =
+  'https://togetherhomecare.clearcareonline.com/dashboard/live/weekly/caregivers/';
+// The client-grouped weekly schedule is the same page without the suffix.
+const CLIENT_VIEW_URL = 'https://togetherhomecare.clearcareonline.com/dashboard/live/weekly/';
+
+async function runScanScript(bodyHtml, { runScripts = false, fetchImpl, breakDocument = false, targetDate, targetClient, windowRef, url } = {}) {
   const dom = new JSDOM(`<!doctype html><html><body>${bodyHtml}</body></html>`, {
-    url: 'https://togetherhomecare.clearcareonline.com/dashboard/live/weekly/caregivers/',
+    url: url || (targetClient ? CLIENT_VIEW_URL : CAREGIVER_VIEW_URL),
     pretendToBeVisual: true,
     runScripts: runScripts ? 'dangerously' : undefined,
   });
@@ -48,6 +53,7 @@ async function runScanScript(bodyHtml, { runScripts = false, fetchImpl, breakDoc
   // How popup.js hands a one-day scan its date: parked on the window by a
   // separate injection, since executeScript cannot pass args to a file.
   if (targetDate !== undefined) dom.window.__thcScanTargetDate = targetDate;
+  if (targetClient !== undefined) dom.window.__thcScanClientName = targetClient;
   if (breakDocument) {
     // Make a call the run section relies on throw, standing in for whatever
     // real breakage (markup change, browser quirk) would take it down.
@@ -624,6 +630,15 @@ test('still flags a scheduled link that exists but cannot be read', async () => 
 
 // A realistic multi-caregiver, multi-day grid: one table, one row per
 // caregiver, one td.day-data per day column -- matching real WellSky markup.
+// The client weekly view is the same grid with the roles swapped: clients down
+// the left, the caregiver's name on each tile. `headerKind` writes the column
+// header that tells the scanner which it is looking at.
+function buildGridWithHeader(rowsSpec, dates, headerKind) {
+  const grid = buildGrid(rowsSpec, dates);
+  const header = `<tr><th>${headerKind}</th>${dates.map((d) => `<th>${d}</th>`).join('')}</tr>`;
+  return grid.replace('<table>', `<table>${header}`);
+}
+
 function buildGrid(caregivers, dates) {
   const rows = caregivers
     .map((caregiver) => {
@@ -1315,4 +1330,210 @@ test('a finished scan leaves the beacon reading done, not stuck mid-run', async 
   await runScanScript(noteFixture('Finished, Fay', 'f1'), { windowRef });
 
   assert.equal(windowRef.window.__thcScanProgress.phase, 'done');
+});
+
+
+// ---------------------------------------------------------------------------
+// Which view a scan is allowed to run on.
+//
+// Position cannot tell a client from a caregiver -- both are just a name in
+// the same cell -- so the scanner reads the left column's own header and
+// refuses anything else. Getting this wrong wrote a whole week backwards once
+// already: a client-view scan logged clients as caregivers and caregivers as
+// clients, silently, on every row.
+// ---------------------------------------------------------------------------
+
+function clientWeek(clientName, shifts, dates) {
+  // On the client view the tile carries the CAREGIVER's name, which the
+  // fixture's `client` field fills in.
+  return buildGridWithHeader([{ name: clientName, shifts }], dates, 'Client');
+}
+
+test('a client scan reads the tile as the caregiver, not the client', async () => {
+  const date = isoDateOffsetFromToday(-1);
+  const html = clientWeek(
+    'Cao, Alexander',
+    [{ date, start: '06:07:00.000000', end: '11:22:00.000000', client: 'Cao, Jaime', eventId: 'cv1' }],
+    [date]
+  );
+
+  const result = await runScanScript(html, { targetClient: 'Cao, Alexander' });
+  const shift = result.records.find((r) => r.event_id === 'cv1');
+
+  assert.equal(shift.client_name, 'Cao, Alexander', 'left column is the client here');
+  assert.equal(shift.caregiver_name, 'Cao, Jaime', 'the tile names the caregiver');
+});
+
+test('a schedule scan still reads the tile as the client', async () => {
+  // The existing orientation must be untouched by the new one.
+  const date = isoDateOffsetFromToday(-1);
+  const html = buildGridWithHeader(
+    [{ name: 'Kulu, Larina', shifts: [
+      { date, start: '10:00:00.000000', end: '18:00:00.000000', client: 'Cochrane, Kim', eventId: 'sv1' },
+    ] }],
+    [date],
+    'Caregiver'
+  );
+
+  const result = await runScanScript(html);
+  const shift = result.records.find((r) => r.event_id === 'sv1');
+
+  assert.equal(shift.caregiver_name, 'Kulu, Larina');
+  assert.equal(shift.client_name, 'Cochrane, Kim');
+});
+
+test('Scan Schedule refuses a page whose left column is clients', async () => {
+  // The exact failure that corrupted 10/11-10/17. It wrote every row with the
+  // names reversed and reported success.
+  const date = isoDateOffsetFromToday(-1);
+  const html = clientWeek(
+    'Cao, Alexander',
+    [{ date, start: '06:07:00.000000', end: '11:22:00.000000', client: 'Cao, Jaime', eventId: 'x1' }],
+    [date]
+  );
+
+  const result = await runScanScript(html);
+
+  assert.equal(result.wrongViewForScheduleScan, true);
+  assert.equal(result.columnKind, 'client');
+  assert.equal(result.records, undefined, 'nothing was read, so nothing can be written');
+});
+
+test('a client scan refuses the caregiver view', async () => {
+  const date = isoDateOffsetFromToday(-1);
+  const html = buildGridWithHeader(
+    [{ name: 'Kulu, Larina', shifts: [
+      { date, start: '10:00:00.000000', end: '18:00:00.000000', client: 'Cochrane, Kim', eventId: 'y1' },
+    ] }],
+    [date],
+    'Caregiver'
+  );
+
+  const result = await runScanScript(html, { targetClient: 'Cochrane, Kim' });
+
+  assert.equal(result.wrongViewForClientScan, true);
+  assert.equal(result.columnKind, 'caregiver');
+});
+
+test('a client scan refuses a page it cannot identify at all', async () => {
+  // No header to read means no evidence of orientation. Refusing is the only
+  // safe answer -- a guess here is the whole bug.
+  const date = isoDateOffsetFromToday(-1);
+  const html = buildGrid(
+    [{ name: 'Cao, Alexander', shifts: [
+      { date, start: '06:07:00.000000', end: '11:22:00.000000', client: 'Cao, Jaime', eventId: 'z1' },
+    ] }],
+    [date]
+  );
+
+  const result = await runScanScript(html, { targetClient: 'Cao, Alexander' });
+
+  assert.equal(result.wrongViewForClientScan, true);
+  assert.equal(result.columnKind, null);
+});
+
+test('a client scan reads only the client asked for', async () => {
+  const date = isoDateOffsetFromToday(-1);
+  const html = buildGridWithHeader(
+    [
+      { name: 'Cao, Alexander', shifts: [
+        { date, start: '06:00:00.000000', end: '11:00:00.000000', client: 'Cao, Jaime', eventId: 'm1' },
+      ] },
+      { name: 'Cochrane, Kim', shifts: [
+        { date, start: '10:00:00.000000', end: '18:00:00.000000', client: 'Kulu, Larina', eventId: 'm2' },
+      ] },
+    ],
+    [date],
+    'Client'
+  );
+
+  const result = await runScanScript(html, { targetClient: 'Cochrane, Kim' });
+
+  assert.deepEqual(result.records.map((r) => r.event_id), ['m2']);
+});
+
+test('a client scan matches the name regardless of case and spacing', async () => {
+  const date = isoDateOffsetFromToday(-1);
+  const html = clientWeek(
+    'Cochrane, Kim',
+    [{ date, start: '10:00:00.000000', end: '18:00:00.000000', client: 'Kulu, Larina', eventId: 'n1' }],
+    [date]
+  );
+
+  const result = await runScanScript(html, { targetClient: '  cochrane,   KIM ' });
+
+  assert.equal(result.records.length, 1);
+});
+
+test('a client scan writes nothing when the name matches no row', async () => {
+  // Writing an empty result would clear that client's entire week.
+  const date = isoDateOffsetFromToday(-1);
+  const html = clientWeek(
+    'Cochrane, Kim',
+    [{ date, start: '10:00:00.000000', end: '18:00:00.000000', client: 'Kulu, Larina', eventId: 'p1' }],
+    [date]
+  );
+
+  const result = await runScanScript(html, { targetClient: 'Nobody, Here' });
+
+  assert.equal(result.clientNotFound, true);
+  assert.equal(result.records, undefined);
+  assert.deepEqual(result.availableRowNames, ['Cochrane, Kim'], 'so the panel can show the spelling');
+});
+
+test('a client scan emits no idle-caregiver placeholder rows', async () => {
+  // The placeholder carries a caregiver name, and a client row has no
+  // caregiver to name. The empty days are declared as coverage instead.
+  const d1 = isoDateOffsetFromToday(-2);
+  const d2 = isoDateOffsetFromToday(-1);
+  const html = clientWeek(
+    'Cochrane, Kim',
+    [{ date: d1, start: '10:00:00.000000', end: '18:00:00.000000', client: 'Kulu, Larina', eventId: 'q1' }],
+    [d1, d2]
+  );
+
+  const result = await runScanScript(html, { targetClient: 'Cochrane, Kim' });
+
+  assert.equal(result.records.filter((r) => r.status === 'no_shift').length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// Coverage: what the scan tells the Sheet it is entitled to delete.
+// ---------------------------------------------------------------------------
+
+test('a client scan declares every visible day, including the empty ones', async () => {
+  // The day with no shift produces no row, and is exactly the day whose stale
+  // cell has to be cleared -- so it must be declared, not inferred from rows.
+  const d1 = isoDateOffsetFromToday(-2);
+  const d2 = isoDateOffsetFromToday(-1);
+  const html = clientWeek(
+    'Cochrane, Kim',
+    [{ date: d1, start: '10:00:00.000000', end: '18:00:00.000000', client: 'Kulu, Larina', eventId: 'r1' }],
+    [d1, d2]
+  );
+
+  const result = await runScanScript(html, { targetClient: 'Cochrane, Kim' });
+
+  assert.equal(result.coverage.mode, 'client');
+  assert.equal(result.coverage.client_name, 'Cochrane, Kim');
+  assert.deepEqual(result.coverage.dates, [d1, d2]);
+});
+
+test('a one-day scan declares only that day', async () => {
+  const d1 = isoDateOffsetFromToday(-2);
+  const d2 = isoDateOffsetFromToday(-1);
+  const html = buildGridWithHeader(
+    [{ name: 'Kulu, Larina', shifts: [
+      { date: d1, start: '10:00:00.000000', end: '18:00:00.000000', client: 'Cochrane, Kim', eventId: 's1' },
+      { date: d2, start: '10:00:00.000000', end: '18:00:00.000000', client: 'Cochrane, Kim', eventId: 's2' },
+    ] }],
+    [d1, d2],
+    'Caregiver'
+  );
+
+  const result = await runScanScript(html, { targetDate: d2 });
+
+  assert.deepEqual(result.coverage.dates, [d2]);
+  assert.equal(result.coverage.mode, 'schedule');
+  assert.equal(result.coverage.client_name, null);
 });
